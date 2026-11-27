@@ -394,43 +394,84 @@ def log(section: str, text: str):
 # ----------------------------------------------------------------------
 # ---- STAGE 1: Dataset Understanding ----
 # ----------------------------------------------------------------------
-def _is_identifier_like(s: pd.Series) -> bool:
-    """True when almost every value is unique (IDs, names, emails). Charts of these are meaningless."""
+def _is_identifier_like(s: pd.Series, column_name: str = "") -> bool:
+    """Identify keys/free-text fields that should not be treated as measurements."""
+    name = str(column_name).strip().lower()
+    # Match identifier words, not arbitrary substrings (e.g. "paid_amount" is not an ID).
+    if (name.endswith(("_id", " id", "_code", " code"))
+            or any(_re.search(rf"(^|[_\W]){token}([_\W]|$)", name)
+                   for token in ("id", "code", "uuid", "email", "phone", "mobile", "postcode", "zip"))):
+        return True
     n = int(s.notna().sum())
-    if n < 20 or pd.api.types.is_float_dtype(s) or pd.api.types.is_bool_dtype(s):
+    if n < 20 or pd.api.types.is_bool_dtype(s):
         return False
-    return s.nunique(dropna=True) / n >= 0.95
+    if pd.api.types.is_numeric_dtype(s) or pd.api.types.is_datetime64_any_dtype(s):
+        return False
+    # Do not mistake numeric measurements or dates stored as text for identifiers.
+    sample = s.dropna().astype(str).head(min(300, n))
+    numeric_sample = pd.to_numeric(sample.str.replace(r"[,$₹€£%\s]", "", regex=True), errors="coerce")
+    if len(numeric_sample) and numeric_sample.notna().mean() >= 0.90:
+        return False
+    date_sample = pd.to_datetime(sample, errors="coerce")
+    if len(date_sample) and date_sample.notna().mean() >= 0.85 and sample.str.contains(r"[-/:]", regex=True).mean() >= 0.7:
+        return False
+    # High-cardinality free text / names are not useful as category charts.
+    return s.nunique(dropna=True) / n >= 0.90
+
+
+def _infer_column_types(df: pd.DataFrame):
+    """Infer useful date/numeric columns without changing the uploaded source data."""
+    id_cols = [c for c in df.columns if _is_identifier_like(df[c], c)]
+    date_cols = list(df.select_dtypes(include=["datetime", "datetimetz"]).columns)
+    numeric_cols = list(df.select_dtypes(include=np.number).columns)
+    categorical_cols = list(df.select_dtypes(include=["object", "category", "bool", "string"]).columns)
+
+    for c in categorical_cols[:]:
+        values = df[c].dropna()
+        if values.empty or c in id_cols:
+            continue
+        sample = values.astype(str).head(min(300, len(values)))
+        # Date parsing is accepted only when most non-empty values parse successfully.
+        parsed_dates = pd.to_datetime(sample, errors="coerce")
+        date_ratio = parsed_dates.notna().mean()
+        date_hint = bool(_re.search(r"(^|[_\W])(date|time|timestamp|datetime)([_\W]|$)", str(c).lower()))
+        if date_ratio >= 0.85 and (date_hint or sample.str.contains(r"[-/:]", regex=True).mean() >= 0.7):
+            date_cols.append(c)
+            categorical_cols.remove(c)
+            continue
+        # Numeric-looking strings (e.g. "1,250", "$42.5", "18%") are measurements.
+        cleaned = values.astype(str).str.replace(r"[,$₹€£%\s]", "", regex=True)
+        parsed_num = pd.to_numeric(cleaned, errors="coerce")
+        if len(parsed_num) and parsed_num.notna().mean() >= 0.90:
+            numeric_cols.append(c)
+            categorical_cols.remove(c)
+
+    numeric_cols = [c for c in dict.fromkeys(numeric_cols) if c not in id_cols]
+    date_cols = [c for c in dict.fromkeys(date_cols) if c not in id_cols]
+    categorical_cols = [c for c in dict.fromkeys(categorical_cols) if c not in id_cols]
+    return id_cols, numeric_cols, categorical_cols, date_cols
+
+
+def _eda_frame(df: pd.DataFrame, info: dict) -> pd.DataFrame:
+    """Create chart-safe numeric/date conversions while retaining original values elsewhere."""
+    chart_df = df.copy()
+    for c in info["numeric_cols"]:
+        if c in chart_df.columns and not pd.api.types.is_numeric_dtype(chart_df[c]):
+            cleaned = chart_df[c].astype("string").str.replace(r"[,$₹€£%\s]", "", regex=True)
+            chart_df[c] = pd.to_numeric(cleaned, errors="coerce")
+    for c in info["datetime_cols"]:
+        if c in chart_df.columns and not pd.api.types.is_datetime64_any_dtype(chart_df[c]):
+            chart_df[c] = pd.to_datetime(chart_df[c], errors="coerce")
+    return chart_df
 
 
 def understand_dataset(df: pd.DataFrame) -> dict:
-    numeric_cols = df.select_dtypes(include=np.number).columns.tolist()
-    # identifier-like columns (customer_id, name, email...) are not analysed as numbers or categories
-    id_cols = [c for c in df.columns if _is_identifier_like(df[c])]
-    numeric_cols = [c for c in numeric_cols if c not in id_cols]
-    categorical_cols = df.select_dtypes(include=["object", "category", "bool"]).columns.tolist()
-    datetime_cols = df.select_dtypes(include=["datetime64[ns]", "datetimetz"]).columns.tolist()
-
-    # try to auto-detect date-like object columns
-    for c in categorical_cols[:]:
-        if df[c].dtype == object:
-            sample = df[c].dropna().astype(str).head(20)
-            if len(sample) and sample.str.match(r"^\d{4}-\d{2}-\d{2}").mean() > 0.7:
-                datetime_cols.append(c)
-                categorical_cols.remove(c)
-
-    # candidate targets: low-cardinality categorical, or any numeric column
-    target_candidates = [
-        c for c in categorical_cols if 1 < df[c].nunique() <= 20
-    ] + numeric_cols
-
+    id_cols, numeric_cols, categorical_cols, datetime_cols = _infer_column_types(df)
+    target_candidates = [c for c in categorical_cols if 1 < df[c].nunique() <= 30] + numeric_cols
     return {
-        "rows": df.shape[0],
-        "id_cols": id_cols,
-        "cols": df.shape[1],
-        "numeric_cols": numeric_cols,
-        "categorical_cols": categorical_cols,
-        "datetime_cols": datetime_cols,
-        "target_candidates": target_candidates,
+        "rows": df.shape[0], "id_cols": id_cols, "cols": df.shape[1],
+        "numeric_cols": numeric_cols, "categorical_cols": categorical_cols,
+        "datetime_cols": datetime_cols, "target_candidates": target_candidates,
     }
 
 
@@ -558,14 +599,16 @@ def privacy_scan(df: pd.DataFrame) -> pd.DataFrame:
 # ---- STAGE 3: Automated, context-aware EDA ----
 # ----------------------------------------------------------------------
 def _correlation_frame(df: pd.DataFrame, numeric_cols: list, categorical_cols: list) -> pd.DataFrame:
-    """Numeric columns plus two-class columns (e.g. churn Yes/No) encoded as 0/1."""
-    data = df[[c for c in numeric_cols if df[c].nunique() > 1]].copy()
+    """Numeric measurements plus binary categories encoded as 0/1."""
+    usable = [c for c in numeric_cols if c in df.columns and df[c].nunique(dropna=True) > 1]
+    data = df[usable].copy()
     for c in categorical_cols:
+        if c not in df.columns:
+            continue
         vals = sorted(df[c].dropna().astype(str).unique())
         if len(vals) == 2:
-            coded = df[c].astype(str).where(df[c].notna()).map({vals[0]: 0, vals[1]: 1})
-            data[f"{c} ({vals[1]}=1)"] = coded
-    return data
+            data[f"{c} ({vals[1]}=1)"] = df[c].astype("string").map({vals[0]: 0, vals[1]: 1})
+    return data.replace([np.inf, -np.inf], np.nan)
 
 
 def _strength(r: float) -> str:
@@ -573,117 +616,178 @@ def _strength(r: float) -> str:
     return "negligible" if r < 0.1 else "weak" if r < 0.3 else "moderate" if r < 0.5 else "strong"
 
 
+def _plotly_layout(fig, height=420):
+    fig.update_layout(
+        template="plotly_white", height=height,
+        margin=dict(l=45, r=25, t=65, b=65),
+        legend_title_text="", hoverlabel=dict(namelength=-1),
+    )
+    fig.update_xaxes(showgrid=False, automargin=True)
+    fig.update_yaxes(gridcolor="#E9EEF5", automargin=True)
+    return fig
+
+
 def render_eda(df: pd.DataFrame, info: dict):
+    """Generate charts from the actual inferred meaning of each uploaded column."""
+    chart_df = _eda_frame(df, info)
     id_cols = set(info.get("id_cols", []))
-    numeric_cols = [c for c in info["numeric_cols"] if c not in id_cols]
-    # only low-cardinality columns make a readable category chart
-    categorical_cols = [
-        c for c in info["categorical_cols"]
-        if c not in id_cols and 1 < df[c].nunique() <= 20
-    ]
-    hidden = [c for c in df.columns if c in id_cols]
-    hidden += [c for c in info["categorical_cols"]
-               if c not in id_cols and df[c].nunique() > 20]
-    if hidden:
-        st.info(
-            "Hidden from the charts because nearly every value is different "
-            f"(identifiers or free text): {', '.join(hidden)}. "
-            "A bar or histogram of such a column shows nothing useful."
-        )
+    numeric_cols = [c for c in info["numeric_cols"] if c not in id_cols and c in chart_df]
+    categorical_all = [c for c in info["categorical_cols"] if c not in id_cols and c in chart_df]
+    date_cols = [c for c in info["datetime_cols"] if c in chart_df]
+    categorical_cols = [c for c in categorical_all if 1 < chart_df[c].nunique(dropna=True) <= 50]
+    ignored = [c for c in df.columns if c in id_cols]
+    ignored += [c for c in categorical_all if chart_df[c].nunique(dropna=True) > 50]
 
-    st.subheader("Distributions")
+    st.markdown("#### Dataset-aware visual analysis")
+    st.caption("Charts are selected from detected column types. High-cardinality identifiers are excluded to avoid misleading plots.")
+    if ignored:
+        st.info("Not charted as categories (identifier/free-text or too many distinct values): " + ", ".join(map(str, ignored)))
+
+    # 1. Numeric distributions: histogram and box plot are complementary.
     if numeric_cols:
-        col_choice = st.multiselect(
-            "Numeric columns to visualize",
-            numeric_cols,
-            default=numeric_cols[: min(4, len(numeric_cols))],
+        st.subheader("1. Numeric distributions")
+        selected_numeric = st.multiselect(
+            "Choose numeric columns", numeric_cols,
+            default=numeric_cols[:min(4, len(numeric_cols))], key="eda_numeric_cols"
         )
-        cols = st.columns(2)
-        for i, c in enumerate(col_choice):
-            fig = px.histogram(
-                df, x=c, nbins=30, title=f"Distribution of {c}",
-                marginal="box", template="plotly_white",
-            )
-            cols[i % 2].plotly_chart(fig, use_container_width=True)
+        for offset in range(0, len(selected_numeric), 2):
+            pair = st.columns(2)
+            for j, col_name in enumerate(selected_numeric[offset:offset+2]):
+                series = chart_df[col_name].replace([np.inf, -np.inf], np.nan).dropna()
+                if series.empty:
+                    pair[j].warning(f"{col_name} has no valid numeric values to plot.")
+                    continue
+                plot_data = pd.DataFrame({col_name: series})
+                fig = px.histogram(plot_data, x=col_name, nbins=min(40, max(10, int(np.sqrt(len(series))))),
+                                   marginal="box", histnorm=None,
+                                   title=f"Distribution of {col_name}",
+                                   labels={col_name: col_name, "count": "Number of records"})
+                fig.update_traces(hovertemplate=f"{col_name}: %{{x}}<br>Records: %{{y}}<extra></extra>")
+                _plotly_layout(fig, 390)
+                pair[j].plotly_chart(fig, use_container_width=True)
     else:
-        st.info("No numeric columns detected for distribution plots.")
+        st.info("No reliable numeric measurement columns were detected in this dataset.")
 
+    # 2. Categorical frequencies: horizontal bars, top categories, explicit missing bucket.
     if categorical_cols:
-        st.subheader("Category Breakdown")
-        cat_choice = st.selectbox("Categorical column", categorical_cols)
-        counts = df[cat_choice].fillna("Missing").astype(str).value_counts().reset_index()
-        counts.columns = [cat_choice, "count"]
-        counts["share"] = (counts["count"] / counts["count"].sum()).map("{:.0%}".format)
-        fig = px.bar(
-            counts, x=cat_choice, y="count", text="share",
-            title=f"Distribution of {cat_choice} (count and share of rows)",
-            template="plotly_white",
-        )
-        fig.update_traces(textposition="outside")
+        st.subheader("2. Category breakdown")
+        cat_choice = st.selectbox("Select a categorical column", categorical_cols, key="eda_category_col")
+        counts = chart_df[cat_choice].astype("string").fillna("Missing").value_counts().head(20).sort_values()
+        count_df = counts.rename_axis("Category").reset_index(name="Records")
+        count_df["Share"] = count_df["Records"] / max(int(count_df["Records"].sum()), 1) * 100
+        fig = px.bar(count_df, x="Records", y="Category", orientation="h", text=count_df["Share"].map(lambda v: f"{v:.1f}%"),
+                     title=f"Top categories in {cat_choice}", labels={"Records": "Number of records"})
+        fig.update_traces(textposition="outside", cliponaxis=False)
+        _plotly_layout(fig, max(380, 32 * len(count_df) + 120))
         st.plotly_chart(fig, use_container_width=True)
+        if chart_df[cat_choice].nunique(dropna=True) > 20:
+            st.caption("Showing the 20 most frequent categories. Percentages are calculated within the displayed categories.")
     else:
-        st.info("No low-cardinality categorical columns to chart.")
+        st.info("No categorical columns with a useful number of distinct values were detected.")
 
-    data = _correlation_frame(df, numeric_cols, categorical_cols)
-    if data.shape[1] > 1:
-        st.subheader("Correlation Analysis")
-        corr = data.corr()
-        lower = ~np.triu(np.ones(corr.shape, dtype=bool))      # each pair once, no diagonal
-        shown = corr.where(lower).iloc[1:, :-1]
-        fig = px.imshow(
-            shown, text_auto=".2f", color_continuous_scale="RdBu_r", zmin=-1, zmax=1,
-            aspect="auto", title="Correlation heatmap (each pair shown once)",
-        )
-        fig.update_layout(height=max(380, 75 * len(shown) + 170), margin=dict(l=20, r=20, t=60, b=20))
-        fig.update_xaxes(tickangle=-35, automargin=True)
-        fig.update_yaxes(automargin=True)
-        st.plotly_chart(fig, use_container_width=True)
-
-        pairs = corr.where(lower).stack()
-        pairs = pairs.reindex(pairs.abs().sort_values(ascending=False).index).head(3)
-        if pairs.abs().max() < 0.1:
-            st.info("All relationships are negligible (|r| below 0.10): in this data the columns "
-                    "move independently of each other.")
+    # 3. Date/time trends: choose a measure and aggregate at a sensible interval.
+    if date_cols:
+        st.subheader("3. Time-based trends")
+        d1, d2 = st.columns(2)
+        date_col = d1.selectbox("Date/time column", date_cols, key="eda_date_col")
+        if numeric_cols:
+            measure = d2.selectbox("Measure", numeric_cols, key="eda_time_measure")
+            agg = st.selectbox("Aggregation", ["Sum", "Mean", "Median", "Count"], key="eda_time_agg")
         else:
-            st.markdown("**Strongest relationships**")
-            for (a_col, b_col), r in pairs.items():
-                direction = "move together" if r > 0 else "move in opposite directions"
-                st.markdown(f"- **{a_col}** and **{b_col}**: r = {r:+.2f} ({_strength(r)}), they {direction}.")
-        st.caption("Correlation measures straight-line relationships only. A value near 0 does not "
-                   "prove two columns are unrelated, and correlation does not show cause and effect.")
-
-    if len(numeric_cols) >= 2:
-        st.subheader("Feature Relationship Explorer")
-        c1, c2 = st.columns(2)
-        x = c1.selectbox("X axis", numeric_cols, index=0, key="rel_x")
-        y = c2.selectbox("Y axis", numeric_cols, index=min(1, len(numeric_cols) - 1), key="rel_y")
-        color_by = None
-        if categorical_cols:
-            color_by = st.selectbox("Color by (optional)", ["None"] + categorical_cols, key="rel_color")
-            color_by = None if color_by == "None" else color_by
-        plot_df = df.sample(5000, random_state=0) if len(df) > 5000 else df
-        x_disc, y_disc = df[x].nunique() <= 12, df[y].nunique() <= 12
-        if x == y:
-            st.info("Choose two different columns.")
-        else:
-            if y_disc and not x_disc:       # e.g. complaints (0-6) vs usage: compare distributions
-                fig = px.box(plot_df, x=y, y=x, color=color_by, template="plotly_white",
-                             title=f"{x} for each value of {y}")
-            elif x_disc and not y_disc:
-                fig = px.box(plot_df, x=x, y=y, color=color_by, template="plotly_white",
-                             title=f"{y} for each value of {x}")
-            elif x_disc and y_disc:
-                fig = px.density_heatmap(plot_df, x=x, y=y, text_auto=True,
-                                         color_continuous_scale="Blues", title=f"{x} vs {y} (record counts)")
+            measure, agg = None, "Count"
+        time_df = chart_df[[date_col] + ([measure] if measure else [])].copy()
+        time_df[date_col] = pd.to_datetime(time_df[date_col], errors="coerce")
+        time_df = time_df.dropna(subset=[date_col]).sort_values(date_col)
+        if not time_df.empty:
+            span_days = (time_df[date_col].max() - time_df[date_col].min()).days
+            freq = "D" if span_days <= 90 else "W" if span_days <= 730 else "MS"
+            time_df["Period"] = time_df[date_col].dt.to_period("D" if freq == "D" else "W" if freq == "W" else "M").dt.start_time
+            if measure:
+                grouped = time_df.groupby("Period")[measure]
+                trend = grouped.count() if agg == "Count" else grouped.sum(min_count=1) if agg == "Sum" else grouped.mean() if agg == "Mean" else grouped.median()
+                trend_df = trend.rename("Value").reset_index()
+                y_label = f"{agg} of {measure}"
             else:
-                fig = px.scatter(plot_df, x=x, y=y, color=color_by, opacity=0.55,
-                                 template="plotly_white", title=f"{x} vs {y}")
+                trend_df = time_df.groupby("Period").size().rename("Records").reset_index(name="Value")
+                y_label = "Number of records"
+            fig = px.line(trend_df, x="Period", y="Value", markers=True, title=f"{y_label} over time",
+                          labels={"Period": "Date", "Value": y_label})
+            _plotly_layout(fig, 430)
             st.plotly_chart(fig, use_container_width=True)
-            if x_disc or y_disc:
-                st.caption("One of these columns has only a few distinct values, so a box plot is used "
-                           "instead of a scatter plot, which would pile points into straight lines.")
-        if len(df) > 5000:
-            st.caption("Showing a random sample of 5,000 rows to keep the chart responsive.")
+            st.caption(f"Automatically grouped by {'day' if freq == 'D' else 'week' if freq == 'W' else 'month'} based on the date range.")
+        else:
+            st.warning("The selected date column contains no valid dates.")
+
+    # 4. Numeric measure by category: meaningful group comparisons.
+    if categorical_cols and numeric_cols:
+        st.subheader("4. Compare a measure across categories")
+        c1, c2, c3 = st.columns(3)
+        group_col = c1.selectbox("Group by", categorical_cols, key="eda_group_col")
+        measure_col = c2.selectbox("Measure", numeric_cols, key="eda_group_measure")
+        statistic = c3.selectbox("Statistic", ["Mean", "Median", "Sum", "Count"], key="eda_group_stat")
+        tmp = chart_df[[group_col, measure_col]].copy()
+        tmp[group_col] = tmp[group_col].astype("string").fillna("Missing")
+        if statistic == "Mean":
+            grouped = tmp.groupby(group_col)[measure_col].mean()
+        elif statistic == "Median":
+            grouped = tmp.groupby(group_col)[measure_col].median()
+        elif statistic == "Sum":
+            grouped = tmp.groupby(group_col)[measure_col].sum(min_count=1)
+        else:
+            grouped = tmp.groupby(group_col)[measure_col].count()
+        grouped = grouped.dropna().sort_values(ascending=False).head(15).sort_values()
+        if not grouped.empty:
+            gdf = grouped.rename("Value").reset_index()
+            fig = px.bar(gdf, x="Value", y=group_col, orientation="h", title=f"{statistic} {measure_col} by {group_col}",
+                         labels={"Value": f"{statistic} {measure_col}"})
+            _plotly_layout(fig, max(380, 32 * len(gdf) + 120))
+            st.plotly_chart(fig, use_container_width=True)
+        else:
+            st.info("No valid values available for this category/measure combination.")
+
+    # 5. Correlation: show full matrix (including diagonal) for a readable, conventional heatmap.
+    corr_data = _correlation_frame(chart_df, numeric_cols, categorical_cols)
+    corr_data = corr_data.loc[:, corr_data.nunique(dropna=True) > 1]
+    if corr_data.shape[1] >= 2:
+        st.subheader("5. Correlation analysis")
+        corr = corr_data.corr(method="pearson", min_periods=3)
+        fig = px.imshow(corr, text_auto=".2f", color_continuous_scale="RdBu_r", zmin=-1, zmax=1,
+                        aspect="auto", title="Pearson correlation matrix", labels=dict(color="Correlation"))
+        _plotly_layout(fig, max(420, 55 * len(corr.columns) + 180))
+        fig.update_xaxes(tickangle=-35)
+        st.plotly_chart(fig, use_container_width=True)
+        pairs = corr.where(np.triu(np.ones(corr.shape, dtype=bool), k=1)).stack().dropna()
+        if not pairs.empty:
+            strongest = pairs.reindex(pairs.abs().sort_values(ascending=False).index).head(3)
+            st.markdown("**Strongest observed relationships**")
+            for (a_col, b_col), value in strongest.items():
+                direction = "positive" if value > 0 else "negative"
+                st.markdown(f"- **{a_col}** and **{b_col}**: r = {value:+.2f} ({_strength(value)} {direction} relationship).")
+        st.caption("Correlation measures linear association, not causation. Binary categories are encoded as 0/1; other categories are not arbitrarily encoded.")
+
+    # 6. Relationship explorer with compatible data types.
+    if len(numeric_cols) >= 2:
+        st.subheader("6. Numeric relationship explorer")
+        xcol, ycol = st.columns(2)
+        x = xcol.selectbox("X-axis measure", numeric_cols, key="rel_x")
+        y_options = [c for c in numeric_cols if c != x]
+        y = ycol.selectbox("Y-axis measure", y_options, key="rel_y")
+        color_choices = ["None"] + categorical_cols[:30]
+        color_by = st.selectbox("Color by category (optional)", color_choices, key="rel_color")
+        color_by = None if color_by == "None" else color_by
+        plot_cols = [x, y] + ([color_by] if color_by else [])
+        plot_df = chart_df[plot_cols].replace([np.inf, -np.inf], np.nan).dropna(subset=[x, y])
+        if len(plot_df) > 10000:
+            plot_df = plot_df.sample(10000, random_state=42)
+        fig = px.scatter(plot_df, x=x, y=y, color=color_by, opacity=0.65,
+                         title=f"Relationship between {x} and {y}")
+        _plotly_layout(fig, 440)
+        st.plotly_chart(fig, use_container_width=True)
+        if len(df) > len(plot_df):
+            st.caption(f"Showing {len(plot_df):,} valid sampled records for responsiveness.")
+
+    if not numeric_cols and not categorical_cols and not date_cols:
+        st.warning("No plottable columns were detected. Check whether the file contains headers and usable values.")
 
 
 # ----------------------------------------------------------------------
@@ -1148,6 +1252,11 @@ with st.sidebar:
                 df = pd.read_csv(uploaded)
             else:
                 df = pd.read_excel(uploaded)
+
+            # Normalize reliably detected numeric/date text columns once so EDA,
+            # data health, anomaly detection and ML all use consistent data types.
+            detected_info = understand_dataset(df)
+            df = _eda_frame(df, detected_info)
 
             st.session_state.df = df
             st.session_state.dataset_name = uploaded.name
