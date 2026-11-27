@@ -4,12 +4,18 @@ Detection combines three independent signals per column:
   1. Column name   (whole-word match, camelCase aware)
   2. Column values (regex + checksum validators: Verhoeff for Aadhaar, Luhn for cards)
   3. Statistics    (uniqueness = identifier-like, name-shaped text, PII inside free text)
-Protection offers mask / hash (salted SHA-256) / generalize / drop, and a
-k-anonymity before/after check shows how much re-identification risk was removed.
+Protection offers, per column:
+  keep | mask (partial, keeps last 2) | dots (all characters -> bullets) |
+  random (format-preserving random letters/digits) | hash (salted SHA-256) |
+  generalize | drop
+Auto-protect applies dots / random / smart defaults to every flagged column in one step.
+A k-anonymity before/after check shows how much re-identification risk was removed.
 """
 import hashlib
+import random
 import re
 import secrets
+import string
 import warnings
 from datetime import datetime
 
@@ -19,7 +25,13 @@ import pandas as pd
 RISK_LABEL = {"High": "🔴 High", "Medium": "🟡 Medium", "Low": "🟢 Low risk", "None": "🟢 Normal"}
 RISK_RANK = {"High": 3, "Medium": 2, "Low": 1}
 CONF_RANK = {"High": 3, "Medium": 2, "Low": 1}
-ACTIONS = ["keep", "mask", "hash", "generalize", "drop"]
+ACTIONS = ["keep", "mask", "dots", "random", "hash", "generalize", "drop"]
+
+MODE_DOTS = "Dots (••••••)"
+MODE_RANDOM = "Random characters"
+MODE_SMART = "Smart defaults (mixed)"
+MODE_MANUAL = "Manual (keep everything)"
+AUTO_MODES = [MODE_DOTS, MODE_RANDOM, MODE_SMART, MODE_MANUAL]
 
 # ------------------------------------------------------------------ validators
 _D = [[0,1,2,3,4,5,6,7,8,9],[1,2,3,4,0,6,7,8,9,5],[2,3,4,0,1,7,8,9,5,6],[3,4,0,1,2,8,9,5,6,7],
@@ -199,7 +211,29 @@ def exposure_score(scan: pd.DataFrame) -> int:
     return int(min(100, 20 * high + 8 * med + low))
 
 
+# ------------------------------------------------------------------ auto-protect
+def auto_action(category: str, risk_label: str, mode: str) -> str:
+    """Default action for one flagged column under the chosen auto-protect mode.
+
+    Dots / Random apply to High and Medium risk columns. Low-risk columns (age, gender,
+    city) keep their smart default so analysis stays useful.
+    """
+    smart = DEFAULT_ACTION.get(category, "keep")
+    if mode == MODE_MANUAL:
+        return "keep"
+    if mode == MODE_SMART or "Low" in risk_label:
+        return smart
+    return "dots" if mode == MODE_DOTS else "random"
+
+
 # ------------------------------------------------------------------ protection
+def _as_text(v) -> str:
+    """String form of a value; whole-number floats lose the trailing .0 (9876543210.0 -> 9876543210)."""
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v)
+
+
 def _mask(v):
     if pd.isna(v):
         return v
@@ -208,6 +242,34 @@ def _mask(v):
         user, dom = s.split("@", 1)
         return (user[:1] + "***@" + dom)
     return "*" * max(len(s) - 2, 0) + s[-2:]
+
+
+def _dots(v):
+    """Replace every character with a bullet. Length is kept, content is gone."""
+    if pd.isna(v):
+        return v
+    return "•" * len(_as_text(v))
+
+
+def _random_like(v, salt: str):
+    """Format-preserving random replacement: digits -> random digits, letters -> random letters
+    of the same case. Separators (@ . - space) stay so the value still looks like itself.
+    The same input always gives the same output within a session (seeded by the salt), so
+    duplicate values stay duplicates and counts / group-bys still work."""
+    if pd.isna(v):
+        return v
+    s = _as_text(v)
+    seed = int(hashlib.sha256((salt + s).encode()).hexdigest()[:16], 16)
+    rng = random.Random(seed)
+    out = []
+    for ch in s:
+        if ch.isdigit():
+            out.append(rng.choice(string.digits))
+        elif ch.isalpha():
+            out.append(rng.choice(string.ascii_uppercase if ch.isupper() else string.ascii_lowercase))
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _generalize(s: pd.Series) -> pd.Series:
@@ -234,10 +296,14 @@ def protect(df: pd.DataFrame, actions: dict, salt: str) -> pd.DataFrame:
         if act == "drop":
             out = out.drop(columns=col)
         elif act == "hash":
-            out[col] = out[col].map(
-                lambda v: v if pd.isna(v) else hashlib.sha256((salt + str(v)).encode()).hexdigest()[:12])
+            out[col] = out[col].astype(object).map(
+                lambda v: v if pd.isna(v) else hashlib.sha256((salt + _as_text(v)).encode()).hexdigest()[:12])
         elif act == "mask":
-            out[col] = out[col].map(_mask)
+            out[col] = out[col].astype(object).map(_mask)
+        elif act == "dots":
+            out[col] = out[col].astype(object).map(_dots)
+        elif act == "random":
+            out[col] = out[col].astype(object).map(lambda v: _random_like(v, salt))
         elif act == "generalize":
             out[col] = _generalize(out[col])
     return out
@@ -259,7 +325,8 @@ def render_privacy(df: pd.DataFrame):
 
     st.markdown('<div class="section-title">Privacy and Data Protection</div>', unsafe_allow_html=True)
     st.markdown('<div class="section-caption">Detection uses column names, value patterns with checksums '
-                '(Aadhaar, card) and statistics. Then you choose how to protect each flagged column.</div>',
+                '(Aadhaar, card) and statistics. Sensitive columns are then protected automatically, '
+                'and you can override any column.</div>',
                 unsafe_allow_html=True)
 
     scan = scan_dataset(df)
@@ -280,16 +347,40 @@ def render_privacy(df: pd.DataFrame):
         st.success("No sensitive columns were detected.")
         return
 
+    st.markdown("#### Auto-protect")
+    mode = st.radio(
+        "How should sensitive values be hidden?", AUTO_MODES, horizontal=True, key="privacy_auto_mode",
+        help="Dots replaces every character with •. Random characters swaps digits for random digits and "
+             "letters for random letters, keeping the format (for example 9876543210 becomes 4137829650). "
+             "Low-risk columns such as age, gender and city keep their smart default.")
+    st.caption({
+        MODE_DOTS: "Every High and Medium risk value becomes a row of dots. Strongest hiding, "
+                   "but those columns can no longer be grouped or counted.",
+        MODE_RANDOM: "Format is kept and the same input always maps to the same random output in this "
+                     "session, so duplicates, counts and group-bys still work. Length and punctuation stay visible.",
+        MODE_SMART: "Each category gets the action that suits it: mask, hash, generalize or drop.",
+        MODE_MANUAL: "Nothing is changed until you pick an action below.",
+    }[mode])
+
     st.markdown("#### Protection plan")
-    st.caption("Pick an action for each column. Defaults follow the data-minimization principle.")
-    plan = flagged[["Column", "Category", "Recommended action"]].rename(columns={"Recommended action": "Action"})
+    st.caption("Auto-protect filled in the Action column. Change any row if you want something different.")
+    plan = flagged[["Column", "Category", "Risk"]].copy()
+    plan["Action"] = [auto_action(c, r, mode) for c, r in zip(flagged["Category"], flagged["Risk"])]
     edited = st.data_editor(
-        plan, hide_index=True, use_container_width=True, disabled=["Column", "Category"],
+        plan, hide_index=True, use_container_width=True, disabled=["Column", "Category", "Risk"],
         column_config={"Action": st.column_config.SelectboxColumn("Action", options=ACTIONS, required=True)},
-        key=f"privacy_plan_{abs(hash(tuple(df.columns)))}",
+        key=f"privacy_plan_{abs(hash(tuple(df.columns)))}_{abs(hash(mode))}",
     )
     salt = st.session_state.setdefault("privacy_salt", secrets.token_hex(8))
-    protected = protect(df, dict(zip(edited["Column"], edited["Action"])), salt)
+    actions = dict(zip(edited["Column"], edited["Action"]))
+    protected = protect(df, actions, salt)
+
+    changed = [c for c, a in actions.items() if a != "keep" and c in df.columns]
+    if changed:
+        st.success(f"{len(changed)} column(s) protected: {', '.join(changed[:8])}"
+                   f"{'…' if len(changed) > 8 else ''}")
+    else:
+        st.info("No column is being changed right now.")
 
     st.markdown("#### Re-identification check (k-anonymity)")
     default_q = [c for c, cat in zip(scan["Column"], scan["Category"]) if cat in QUASI_CATEGORIES]
@@ -309,21 +400,32 @@ def render_privacy(df: pd.DataFrame):
 
     st.markdown("#### Protected dataset preview")
     st.dataframe(protected.head(15), use_container_width=True)
-    audit = edited.assign(Risk=flagged["Risk"].values,
-                          Time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"), Rows=len(df))
+
+    shown = [c for c in changed if c in protected.columns][:4]
+    if shown:
+        with st.expander("Compare original and protected values (first 5 rows)"):
+            cmp = pd.DataFrame(index=df.head(5).index)
+            for c in shown:
+                cmp[f"{c} (original)"] = df[c].head(5).astype(str)
+                cmp[f"{c} (protected)"] = protected[c].head(5).astype(str)
+            st.dataframe(cmp, use_container_width=True)
+
+    audit = edited.assign(Time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"), Rows=len(df), Mode=mode)
     d1, d2 = st.columns(2)
-    d1.download_button("Download protected dataset (.csv)", protected.to_csv(index=False),
+    # utf-8-sig so Excel shows the bullet characters correctly
+    d1.download_button("Download protected dataset (.csv)", protected.to_csv(index=False).encode("utf-8-sig"),
                        "protected_dataset.csv", "text/csv", use_container_width=True)
-    d2.download_button("Download privacy audit log (.csv)", audit.to_csv(index=False),
+    d2.download_button("Download privacy audit log (.csv)", audit.to_csv(index=False).encode("utf-8-sig"),
                        "privacy_audit_log.csv", "text/csv", use_container_width=True)
 
     with st.expander("How this maps to data-protection principles"):
         st.markdown(
             "- **Data minimization** (DPDP Act 2023, GDPR Art. 5): drop columns the analysis does not need.\n"
-            "- **Pseudonymisation** (GDPR Art. 4(5)): salted SHA-256 hashing replaces identifiers.\n"
+            "- **Pseudonymisation** (GDPR Art. 4(5)): salted SHA-256 hashing and seeded random replacement "
+            "swap identifiers for substitutes.\n"
             "- **Special categories** (GDPR Art. 9): religion, caste, health and similar columns are flagged High.\n"
-            "- **Audit trail**: the log records which action was chosen for each column.\n\n"
-            "Hashing is pseudonymisation, not anonymisation. This tool supports a human review "
-            "and does not certify legal compliance.")
+            "- **Audit trail**: the log records the mode and the action chosen for each column.\n\n"
+            "Hashing and random replacement are pseudonymisation, not anonymisation. Dots remove the value "
+            "entirely. This tool supports a human review and does not certify legal compliance.")
     st.caption("Limits: pattern detection can miss names inside free text, and rules cover Indian ID formats "
                "and common global ones. Always review the findings before sharing data.")
