@@ -42,7 +42,7 @@ def _markdown(body, *args, **kwargs):
 
 st.markdown = _markdown
 import extensions as ext
-import privacy
+import eda
 from sklearn.ensemble import (
     IsolationForest,
     RandomForestClassifier,
@@ -406,7 +406,7 @@ def _is_identifier_like(s: pd.Series) -> bool:
 def understand_dataset(df: pd.DataFrame) -> dict:
     numeric_cols = df.select_dtypes(include=np.number).columns.tolist()
     # identifier-like columns (customer_id, name, email...) are not analysed as numbers or categories
-    id_cols = [c for c in df.columns if _is_identifier_like(df[c])]
+    id_cols = [c for c, t in eda.infer_types(df).items() if t == "id"]
     numeric_cols = [c for c in numeric_cols if c not in id_cols]
     categorical_cols = df.select_dtypes(include=["object", "category", "bool"]).columns.tolist()
     datetime_cols = df.select_dtypes(include=["datetime64[ns]", "datetimetz"]).columns.tolist()
@@ -520,473 +520,47 @@ def data_quality_report(df: pd.DataFrame) -> dict:
 # ----------------------------------------------------------------------
 # ---- Privacy / Security Scan ----
 # ----------------------------------------------------------------------
+SENSITIVE_KEYWORDS = {
+    "email": "🔴 Sensitive (PII)",
+    "phone": "🔴 Sensitive (PII)",
+    "mobile": "🔴 Sensitive (PII)",
+    "ssn": "🔴 Sensitive (ID)",
+    "aadhar": "🔴 Sensitive (ID)",
+    "passport": "🔴 Sensitive (ID)",
+    "credit": "🔴 Sensitive (Financial)",
+    "card": "🔴 Sensitive (Financial)",
+    "salary": "🟡 Potentially sensitive (Financial)",
+    "income": "🟡 Potentially sensitive (Financial)",
+    "address": "🔴 Sensitive (PII)",
+    "name": "🟡 Potentially sensitive (PII)",
+    "dob": "🟡 Potentially sensitive (PII)",
+    "birth": "🟡 Potentially sensitive (PII)",
+    "age": "🟢 Low risk",
+    "gender": "🟢 Low risk",
+    "password": "🔴 Sensitive (Credential)",
+    "ip_address": "🔴 Sensitive (Technical)",
+}
+
+
 def privacy_scan(df: pd.DataFrame) -> pd.DataFrame:
-    """Layered privacy scan (names + values + statistics). See privacy.py."""
-    return privacy.scan_compat(df)
+    rows = []
+    for col in df.columns:
+        lc = col.lower()
+        detection = "🟢 Normal"
+        for kw, label in SENSITIVE_KEYWORDS.items():
+            if kw in lc:
+                detection = label
+                break
+        rows.append({"Column": col, "Detection": detection})
+    return pd.DataFrame(rows)
 
 
 # ----------------------------------------------------------------------
 # ---- STAGE 3: Automated, context-aware EDA ----
 # ----------------------------------------------------------------------
-def _correlation_frame(df: pd.DataFrame, numeric_cols: list, categorical_cols: list) -> pd.DataFrame:
-    """Numeric columns plus binary categoricals encoded as 0/1 for correlation."""
-    usable_num = [c for c in numeric_cols if df[c].nunique(dropna=True) > 1]
-    data = df[usable_num].copy() if usable_num else pd.DataFrame(index=df.index)
-    for c in categorical_cols:
-        vals = sorted(df[c].dropna().astype(str).unique())
-        if len(vals) == 2:
-            coded = df[c].astype(str).where(df[c].notna()).map({vals[0]: 0, vals[1]: 1})
-            data[f"{c} ({vals[1]}=1)"] = coded
-    return data
-
-
-def _strength(r: float) -> str:
-    r = abs(r)
-    if r < 0.1:
-        return "negligible"
-    if r < 0.3:
-        return "weak"
-    if r < 0.5:
-        return "moderate"
-    if r < 0.7:
-        return "strong"
-    return "very strong"
-
-
-def _safe_sample(df: pd.DataFrame, n: int = 5000) -> pd.DataFrame:
-    """Return a reproducible sample when the frame is large."""
-    if len(df) <= n:
-        return df
-    return df.sample(n, random_state=42)
-
-
 def render_eda(df: pd.DataFrame, info: dict):
-    """
-    General-purpose EDA that adapts to any tabular dataset:
-      1. Column profile (types, missing, cardinality, basic stats)
-      2. Univariate numeric distributions + summary statistics
-      3. Univariate categorical frequencies (top-N + Other for high cardinality)
-      4. Missing-value overview
-      5. Correlation matrix + strongest pairs
-      6. Interactive bivariate explorer (any column pair)
-    Identifier-like and pure free-text columns are excluded from charts
-    but still appear in the profile table.
-    """
-    id_cols = set(info.get("id_cols", []))
-    numeric_cols = [c for c in info["numeric_cols"] if c not in id_cols]
-    # Keep all non-ID categoricals; high-cardinality ones are handled with top-N
-    all_cat_cols = [c for c in info["categorical_cols"] if c not in id_cols]
-    low_card_cats = [c for c in all_cat_cols if 1 < df[c].nunique(dropna=True) <= 25]
-    high_card_cats = [c for c in all_cat_cols if df[c].nunique(dropna=True) > 25]
-    datetime_cols = info.get("datetime_cols", [])
-
-    # ------------------------------------------------------------------
-    # 1. Column profile
-    # ------------------------------------------------------------------
-    st.markdown("#### Column profile")
-    st.caption(
-        "Quick inventory of every column: type, missingness, uniqueness and "
-        "basic statistics. Identifier-like columns (near-unique values) are "
-        "flagged so they are not plotted as ordinary features."
-    )
-
-    profile_rows = []
-    for c in df.columns:
-        s = df[c]
-        n_missing = int(s.isna().sum())
-        missing_pct = 100.0 * n_missing / len(df) if len(df) else 0
-        nunique = int(s.nunique(dropna=True))
-        dtype = str(s.dtype)
-        is_id = c in id_cols
-        sample_vals = (
-            s.dropna().astype(str).head(3).tolist()
-            if nunique > 0
-            else []
-        )
-        sample_str = ", ".join(sample_vals) if sample_vals else "—"
-
-        row = {
-            "Column": c,
-            "Type": dtype,
-            "Missing %": round(missing_pct, 1),
-            "Unique": nunique,
-            "Identifier?": "Yes" if is_id else "",
-            "Sample values": sample_str[:80] + ("…" if len(sample_str) > 80 else ""),
-        }
-        if pd.api.types.is_numeric_dtype(s) and not is_id:
-            row["Mean"] = round(float(s.mean()), 3) if s.notna().any() else None
-            row["Std"] = round(float(s.std()), 3) if s.notna().sum() > 1 else None
-            row["Min"] = round(float(s.min()), 3) if s.notna().any() else None
-            row["Max"] = round(float(s.max()), 3) if s.notna().any() else None
-        else:
-            row["Mean"] = row["Std"] = row["Min"] = row["Max"] = None
-        profile_rows.append(row)
-
-    profile_df = pd.DataFrame(profile_rows)
-    st.dataframe(profile_df, use_container_width=True, hide_index=True)
-
-    if id_cols or high_card_cats:
-        notes = []
-        if id_cols:
-            notes.append(
-                f"**Identifier-like** (excluded from most charts): {', '.join(sorted(id_cols))}"
-            )
-        if high_card_cats:
-            notes.append(
-                f"**High-cardinality categorical** (shown as top-N + Other): "
-                f"{', '.join(high_card_cats)}"
-            )
-        st.info("  \n".join(notes))
-
-    # ------------------------------------------------------------------
-    # 2. Missing-value overview
-    # ------------------------------------------------------------------
-    missing_counts = df.isna().sum()
-    missing_counts = missing_counts[missing_counts > 0].sort_values(ascending=False)
-    if len(missing_counts) > 0:
-        st.markdown("#### Missing values")
-        miss_df = missing_counts.reset_index()
-        miss_df.columns = ["Column", "Missing count"]
-        miss_df["Missing %"] = (miss_df["Missing count"] / len(df) * 100).round(1)
-        fig_miss = px.bar(
-            miss_df.head(20),
-            x="Missing %",
-            y="Column",
-            orientation="h",
-            title="Columns with missing values (top 20)",
-            template="plotly_white",
-            color="Missing %",
-            color_continuous_scale=["#93C5FD", "#1D4ED8"],
-        )
-        fig_miss.update_layout(
-            height=max(280, 28 * min(len(miss_df), 20) + 80),
-            showlegend=False,
-            coloraxis_showscale=False,
-            margin=dict(l=10, r=10, t=50, b=10),
-        )
-        st.plotly_chart(fig_miss, use_container_width=True)
-    else:
-        st.success("No missing values detected in any column.")
-
-    # ------------------------------------------------------------------
-    # 3. Univariate — Numeric
-    # ------------------------------------------------------------------
-    st.markdown("#### Numeric distributions")
-    if not numeric_cols:
-        st.info("No usable numeric columns found for distribution plots.")
-    else:
-        default_num = numeric_cols[: min(4, len(numeric_cols))]
-        chosen_num = st.multiselect(
-            "Select numeric columns",
-            options=numeric_cols,
-            default=default_num,
-            key="eda_num_cols",
-            help="Histograms and box plots for the selected columns.",
-        )
-        if chosen_num:
-            # Summary statistics table
-            stats_list = []
-            for c in chosen_num:
-                s = df[c].dropna()
-                if s.empty:
-                    continue
-                stats_list.append({
-                    "Column": c,
-                    "Count": int(s.count()),
-                    "Mean": round(s.mean(), 4),
-                    "Std": round(s.std(), 4) if len(s) > 1 else 0,
-                    "Min": round(s.min(), 4),
-                    "25%": round(s.quantile(0.25), 4),
-                    "Median": round(s.median(), 4),
-                    "75%": round(s.quantile(0.75), 4),
-                    "Max": round(s.max(), 4),
-                    "Skew": round(float(s.skew()), 3) if len(s) > 2 else 0,
-                })
-            if stats_list:
-                st.dataframe(
-                    pd.DataFrame(stats_list),
-                    use_container_width=True,
-                    hide_index=True,
-                )
-
-            plot_df = _safe_sample(df)
-            n_cols = 2 if len(chosen_num) > 1 else 1
-            grid = st.columns(n_cols)
-            for i, c in enumerate(chosen_num):
-                with grid[i % n_cols]:
-                    fig = px.histogram(
-                        plot_df,
-                        x=c,
-                        nbins=min(40, max(10, int(df[c].nunique() ** 0.5) + 5)),
-                        title=f"Distribution of {c}",
-                        marginal="box",
-                        template="plotly_white",
-                        color_discrete_sequence=["#3B82F6"],
-                    )
-                    fig.update_layout(
-                        height=320,
-                        margin=dict(l=10, r=10, t=40, b=10),
-                        showlegend=False,
-                    )
-                    st.plotly_chart(fig, use_container_width=True)
-            if len(df) > 5000:
-                st.caption("Charts use a random sample of 5 000 rows for responsiveness.")
-
-    # ------------------------------------------------------------------
-    # 4. Univariate — Categorical
-    # ------------------------------------------------------------------
-    st.markdown("#### Categorical breakdowns")
-    usable_cats = low_card_cats + high_card_cats
-    if not usable_cats:
-        st.info("No categorical columns available for frequency charts.")
-    else:
-        cat_choice = st.selectbox(
-            "Categorical column",
-            options=usable_cats,
-            key="eda_cat_col",
-        )
-        top_n = st.slider(
-            "Show top N categories (rest grouped as Other)",
-            min_value=5,
-            max_value=30,
-            value=15,
-            key="eda_cat_topn",
-        )
-
-        series = df[cat_choice].fillna("(Missing)").astype(str)
-        vc = series.value_counts()
-        if len(vc) > top_n:
-            top = vc.head(top_n)
-            other_count = int(vc.iloc[top_n:].sum())
-            plot_data = top.copy()
-            plot_data["Other"] = other_count
-        else:
-            plot_data = vc
-
-        counts = plot_data.reset_index()
-        counts.columns = [cat_choice, "count"]
-        counts["share"] = (counts["count"] / counts["count"].sum() * 100).round(1)
-
-        fig = px.bar(
-            counts,
-            x=cat_choice,
-            y="count",
-            text=counts["share"].map(lambda x: f"{x:.0f}%"),
-            title=f"Frequency of {cat_choice}",
-            template="plotly_white",
-            color="count",
-            color_continuous_scale=["#BFDBFE", "#1D4ED8"],
-        )
-        fig.update_traces(textposition="outside")
-        fig.update_layout(
-            height=380,
-            showlegend=False,
-            coloraxis_showscale=False,
-            xaxis_tickangle=-30,
-            margin=dict(l=10, r=10, t=50, b=80),
-        )
-        st.plotly_chart(fig, use_container_width=True)
-
-        with st.expander("Full value counts"):
-            full = vc.reset_index()
-            full.columns = [cat_choice, "count"]
-            full["share %"] = (full["count"] / full["count"].sum() * 100).round(2)
-            st.dataframe(full, use_container_width=True, hide_index=True)
-
-    # ------------------------------------------------------------------
-    # 5. Correlation analysis
-    # ------------------------------------------------------------------
-    st.markdown("#### Correlation analysis")
-    corr_data = _correlation_frame(df, numeric_cols, all_cat_cols)
-    if corr_data.shape[1] < 2:
-        st.info(
-            "Need at least two numeric (or binary categorical) columns "
-            "with variation to compute correlations."
-        )
-    else:
-        # Cap number of features for readable heatmap
-        if corr_data.shape[1] > 20:
-            # Prefer columns with higher variance
-            variances = corr_data.var().sort_values(ascending=False)
-            keep = variances.head(20).index.tolist()
-            corr_data = corr_data[keep]
-            st.caption(
-                f"Showing the 20 highest-variance features (of {len(variances)}) "
-                "to keep the heatmap readable."
-            )
-
-        corr = corr_data.corr(numeric_only=True)
-        # Lower triangle only (cleaner view)
-        mask = np.triu(np.ones(corr.shape, dtype=bool))
-        shown = corr.mask(mask)
-
-        fig = px.imshow(
-            shown,
-            text_auto=".2f",
-            color_continuous_scale="RdBu_r",
-            zmin=-1,
-            zmax=1,
-            aspect="auto",
-            title="Pearson correlation (lower triangle)",
-            template="plotly_white",
-        )
-        fig.update_layout(
-            height=max(360, 55 * len(shown) + 120),
-            margin=dict(l=20, r=20, t=50, b=20),
-        )
-        fig.update_xaxes(tickangle=-40, automargin=True)
-        fig.update_yaxes(automargin=True)
-        st.plotly_chart(fig, use_container_width=True)
-
-        # Strongest pairs
-        pairs = (
-            corr.where(~mask)
-            .stack()
-            .reset_index()
-        )
-        pairs.columns = ["Feature A", "Feature B", "r"]
-        pairs["|r|"] = pairs["r"].abs()
-        pairs = pairs.sort_values("|r|", ascending=False).head(8)
-
-        if pairs.empty or pairs["|r|"].max() < 0.1:
-            st.info(
-                "All pairwise correlations are negligible (|r| < 0.10). "
-                "Columns appear largely independent in a linear sense."
-            )
-        else:
-            st.markdown("**Strongest linear relationships**")
-            for _, row in pairs.iterrows():
-                direction = "positive" if row["r"] > 0 else "negative"
-                st.markdown(
-                    f"- **{row['Feature A']}** ↔ **{row['Feature B']}**: "
-                    f"r = {row['r']:+.3f} ({_strength(row['r'])}, {direction})"
-                )
-        st.caption(
-            "Correlation only captures linear association. Near-zero does not "
-            "prove independence, and correlation never implies causation."
-        )
-
-    # ------------------------------------------------------------------
-    # 6. Interactive bivariate explorer
-    # ------------------------------------------------------------------
-    st.markdown("#### Feature relationship explorer")
-    st.caption(
-        "Pick any two columns. The chart type adapts automatically: "
-        "scatter for continuous–continuous, box/violin for categorical–numeric, "
-        "and a heatmap / stacked bars for categorical–categorical."
-    )
-
-    all_plottable = numeric_cols + all_cat_cols
-    if len(all_plottable) < 2:
-        st.info("Need at least two non-identifier columns to explore relationships.")
-        return
-
-    c1, c2, c3 = st.columns(3)
-    x_col = c1.selectbox("X axis", all_plottable, index=0, key="eda_rel_x")
-    y_options = [c for c in all_plottable if c != x_col] or all_plottable
-    y_col = c2.selectbox(
-        "Y axis",
-        y_options,
-        index=0,
-        key="eda_rel_y",
-    )
-    color_options = ["(None)"] + [c for c in low_card_cats if c not in (x_col, y_col)]
-    color_col = c3.selectbox("Color by (optional)", color_options, key="eda_rel_color")
-    color_by = None if color_col == "(None)" else color_col
-
-    plot_df = _safe_sample(df)
-    x_is_num = x_col in numeric_cols
-    y_is_num = y_col in numeric_cols
-    x_low = x_col in low_card_cats or (x_is_num and df[x_col].nunique() <= 12)
-    y_low = y_col in low_card_cats or (y_is_num and df[y_col].nunique() <= 12)
-
-    try:
-        if x_is_num and y_is_num and not (x_low or y_low):
-            # Continuous scatter
-            fig = px.scatter(
-                plot_df,
-                x=x_col,
-                y=y_col,
-                color=color_by,
-                opacity=0.55,
-                trendline="ols" if color_by is None else None,
-                template="plotly_white",
-                title=f"{y_col} vs {x_col}",
-            )
-            if color_by is None:
-                # trendline adds a second trace; keep layout clean
-                pass
-        elif (x_is_num and y_low) or (y_is_num and x_low):
-            # One continuous, one discrete → box plot
-            cat_axis, num_axis = (x_col, y_col) if x_low else (y_col, x_col)
-            fig = px.box(
-                plot_df,
-                x=cat_axis,
-                y=num_axis,
-                color=color_by,
-                points="outliers",
-                template="plotly_white",
-                title=f"{num_axis} by {cat_axis}",
-            )
-        elif x_low and y_low:
-            # Both discrete → density heatmap of counts
-            fig = px.density_heatmap(
-                plot_df,
-                x=x_col,
-                y=y_col,
-                text_auto=True,
-                color_continuous_scale="Blues",
-                template="plotly_white",
-                title=f"Counts: {x_col} × {y_col}",
-            )
-        else:
-            # Fallback scatter
-            fig = px.scatter(
-                plot_df,
-                x=x_col,
-                y=y_col,
-                color=color_by,
-                opacity=0.5,
-                template="plotly_white",
-                title=f"{y_col} vs {x_col}",
-            )
-
-        fig.update_layout(height=420, margin=dict(l=10, r=10, t=50, b=40))
-        st.plotly_chart(fig, use_container_width=True)
-    except Exception as e:
-        st.warning(f"Could not build the relationship plot: {e}")
-
-    if len(df) > 5000:
-        st.caption("Relationship chart uses a random sample of 5 000 rows.")
-
-    # Optional: simple datetime trend if a datetime column exists
-    if datetime_cols and numeric_cols:
-        with st.expander("Time trend (if datetime columns present)"):
-            dcol = st.selectbox("Datetime column", datetime_cols, key="eda_time_col")
-            ncol = st.selectbox("Numeric column to aggregate", numeric_cols, key="eda_time_num")
-            try:
-                tmp = df[[dcol, ncol]].copy()
-                tmp[dcol] = pd.to_datetime(tmp[dcol], errors="coerce")
-                tmp = tmp.dropna(subset=[dcol]).sort_values(dcol)
-                if len(tmp) >= 5:
-                    # Auto-resample based on span
-                    span_days = (tmp[dcol].max() - tmp[dcol].min()).days
-                    rule = "D" if span_days < 90 else ("W" if span_days < 730 else "M")
-                    ts = tmp.set_index(dcol)[ncol].resample(rule).mean().dropna()
-                    fig_ts = px.line(
-                        ts.reset_index(),
-                        x=dcol,
-                        y=ncol,
-                        markers=True,
-                        template="plotly_white",
-                        title=f"Mean {ncol} over time ({rule} resample)",
-                    )
-                    fig_ts.update_layout(height=360)
-                    st.plotly_chart(fig_ts, use_container_width=True)
-                else:
-                    st.info("Not enough valid datetime values for a trend.")
-            except Exception as e:
-                st.warning(f"Time series plot failed: {e}")
+    """Type-aware EDA for any dataset. See eda.py."""
+    eda.render_eda(df)
 
 
 # ----------------------------------------------------------------------
@@ -1373,7 +947,7 @@ def build_report(df: pd.DataFrame, info: dict, quality: dict, discoveries: list)
 
     sensitive = privacy_results[
         ~privacy_results["Detection"].str.contains(
-            "Normal|Low risk", case=False, na=False
+            "Normal", case=False, na=False
         )
     ]
 
@@ -1838,7 +1412,46 @@ else:
 
     # ---- Privacy ----
     with tabs[2]:
-        privacy.render_privacy(df)
+
+        st.markdown(
+            '<div class="section-title">Privacy Scan</div>',
+            unsafe_allow_html=True
+        )
+        st.markdown(
+            '<div class="section-caption">Flags columns whose names resemble common sensitive-data fields.</div>',
+            unsafe_allow_html=True
+        )
+
+        scan = privacy_scan(df)
+        st.dataframe(scan, use_container_width=True)
+
+        sensitive_cols = scan[
+            scan["Detection"].str.contains("🔴|🟡")
+        ]["Column"].tolist()
+
+        if sensitive_cols:
+            st.warning(
+                f"{len(sensitive_cols)} column(s) may contain sensitive information."
+            )
+
+            mask_cols = st.multiselect(
+                "Mask selected columns in the preview",
+                sensitive_cols
+            )
+
+            if mask_cols:
+                masked = df.copy()
+
+                for c in mask_cols:
+                    masked[c] = "•••••"
+
+                st.dataframe(
+                    masked.head(20),
+                    use_container_width=True
+                )
+        else:
+            st.success("No obviously sensitive columns detected by the current name-based scan.")
+        ext.render_security(df)
 
     # ---- EDA ----
     with tabs[3]:
@@ -2233,7 +1846,7 @@ else:
                     privacy_results = privacy_scan(df)
                     sensitive = privacy_results[
                         ~privacy_results["Detection"].str.contains(
-                            "Normal|Low risk", case=False, na=False
+                            "Normal", case=False, na=False
                         )
                     ]
                     st.metric(
@@ -2251,7 +1864,7 @@ else:
                             hide_index=True,
                         )
                     else:
-                        st.success("No columns were flagged by the privacy scan.")
+                        st.success("No columns were flagged by the name-based scan.")
                 except Exception:
                     st.info(
                         "Privacy scan results are unavailable for display."
