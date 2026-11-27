@@ -42,7 +42,6 @@ def _markdown(body, *args, **kwargs):
 
 st.markdown = _markdown
 import extensions as ext
-import eda
 from sklearn.ensemble import (
     IsolationForest,
     RandomForestClassifier,
@@ -406,7 +405,7 @@ def _is_identifier_like(s: pd.Series) -> bool:
 def understand_dataset(df: pd.DataFrame) -> dict:
     numeric_cols = df.select_dtypes(include=np.number).columns.tolist()
     # identifier-like columns (customer_id, name, email...) are not analysed as numbers or categories
-    id_cols = [c for c, t in eda.infer_types(df).items() if t == "id"]
+    id_cols = [c for c in df.columns if _is_identifier_like(df[c])]
     numeric_cols = [c for c in numeric_cols if c not in id_cols]
     categorical_cols = df.select_dtypes(include=["object", "category", "bool"]).columns.tolist()
     datetime_cols = df.select_dtypes(include=["datetime64[ns]", "datetimetz"]).columns.tolist()
@@ -558,9 +557,133 @@ def privacy_scan(df: pd.DataFrame) -> pd.DataFrame:
 # ----------------------------------------------------------------------
 # ---- STAGE 3: Automated, context-aware EDA ----
 # ----------------------------------------------------------------------
+def _correlation_frame(df: pd.DataFrame, numeric_cols: list, categorical_cols: list) -> pd.DataFrame:
+    """Numeric columns plus two-class columns (e.g. churn Yes/No) encoded as 0/1."""
+    data = df[[c for c in numeric_cols if df[c].nunique() > 1]].copy()
+    for c in categorical_cols:
+        vals = sorted(df[c].dropna().astype(str).unique())
+        if len(vals) == 2:
+            coded = df[c].astype(str).where(df[c].notna()).map({vals[0]: 0, vals[1]: 1})
+            data[f"{c} ({vals[1]}=1)"] = coded
+    return data
+
+
+def _strength(r: float) -> str:
+    r = abs(r)
+    return "negligible" if r < 0.1 else "weak" if r < 0.3 else "moderate" if r < 0.5 else "strong"
+
+
 def render_eda(df: pd.DataFrame, info: dict):
-    """Type-aware EDA for any dataset. See eda.py."""
-    eda.render_eda(df)
+    id_cols = set(info.get("id_cols", []))
+    numeric_cols = [c for c in info["numeric_cols"] if c not in id_cols]
+    # only low-cardinality columns make a readable category chart
+    categorical_cols = [
+        c for c in info["categorical_cols"]
+        if c not in id_cols and 1 < df[c].nunique() <= 20
+    ]
+    hidden = [c for c in df.columns if c in id_cols]
+    hidden += [c for c in info["categorical_cols"]
+               if c not in id_cols and df[c].nunique() > 20]
+    if hidden:
+        st.info(
+            "Hidden from the charts because nearly every value is different "
+            f"(identifiers or free text): {', '.join(hidden)}. "
+            "A bar or histogram of such a column shows nothing useful."
+        )
+
+    st.subheader("Distributions")
+    if numeric_cols:
+        col_choice = st.multiselect(
+            "Numeric columns to visualize",
+            numeric_cols,
+            default=numeric_cols[: min(4, len(numeric_cols))],
+        )
+        cols = st.columns(2)
+        for i, c in enumerate(col_choice):
+            fig = px.histogram(
+                df, x=c, nbins=30, title=f"Distribution of {c}",
+                marginal="box", template="plotly_white",
+            )
+            cols[i % 2].plotly_chart(fig, use_container_width=True)
+    else:
+        st.info("No numeric columns detected for distribution plots.")
+
+    if categorical_cols:
+        st.subheader("Category Breakdown")
+        cat_choice = st.selectbox("Categorical column", categorical_cols)
+        counts = df[cat_choice].fillna("Missing").astype(str).value_counts().reset_index()
+        counts.columns = [cat_choice, "count"]
+        counts["share"] = (counts["count"] / counts["count"].sum()).map("{:.0%}".format)
+        fig = px.bar(
+            counts, x=cat_choice, y="count", text="share",
+            title=f"Distribution of {cat_choice} (count and share of rows)",
+            template="plotly_white",
+        )
+        fig.update_traces(textposition="outside")
+        st.plotly_chart(fig, use_container_width=True)
+    else:
+        st.info("No low-cardinality categorical columns to chart.")
+
+    data = _correlation_frame(df, numeric_cols, categorical_cols)
+    if data.shape[1] > 1:
+        st.subheader("Correlation Analysis")
+        corr = data.corr()
+        lower = ~np.triu(np.ones(corr.shape, dtype=bool))      # each pair once, no diagonal
+        shown = corr.where(lower).iloc[1:, :-1]
+        fig = px.imshow(
+            shown, text_auto=".2f", color_continuous_scale="RdBu_r", zmin=-1, zmax=1,
+            aspect="auto", title="Correlation heatmap (each pair shown once)",
+        )
+        fig.update_layout(height=max(380, 75 * len(shown) + 170), margin=dict(l=20, r=20, t=60, b=20))
+        fig.update_xaxes(tickangle=-35, automargin=True)
+        fig.update_yaxes(automargin=True)
+        st.plotly_chart(fig, use_container_width=True)
+
+        pairs = corr.where(lower).stack()
+        pairs = pairs.reindex(pairs.abs().sort_values(ascending=False).index).head(3)
+        if pairs.abs().max() < 0.1:
+            st.info("All relationships are negligible (|r| below 0.10): in this data the columns "
+                    "move independently of each other.")
+        else:
+            st.markdown("**Strongest relationships**")
+            for (a_col, b_col), r in pairs.items():
+                direction = "move together" if r > 0 else "move in opposite directions"
+                st.markdown(f"- **{a_col}** and **{b_col}**: r = {r:+.2f} ({_strength(r)}), they {direction}.")
+        st.caption("Correlation measures straight-line relationships only. A value near 0 does not "
+                   "prove two columns are unrelated, and correlation does not show cause and effect.")
+
+    if len(numeric_cols) >= 2:
+        st.subheader("Feature Relationship Explorer")
+        c1, c2 = st.columns(2)
+        x = c1.selectbox("X axis", numeric_cols, index=0, key="rel_x")
+        y = c2.selectbox("Y axis", numeric_cols, index=min(1, len(numeric_cols) - 1), key="rel_y")
+        color_by = None
+        if categorical_cols:
+            color_by = st.selectbox("Color by (optional)", ["None"] + categorical_cols, key="rel_color")
+            color_by = None if color_by == "None" else color_by
+        plot_df = df.sample(5000, random_state=0) if len(df) > 5000 else df
+        x_disc, y_disc = df[x].nunique() <= 12, df[y].nunique() <= 12
+        if x == y:
+            st.info("Choose two different columns.")
+        else:
+            if y_disc and not x_disc:       # e.g. complaints (0-6) vs usage: compare distributions
+                fig = px.box(plot_df, x=y, y=x, color=color_by, template="plotly_white",
+                             title=f"{x} for each value of {y}")
+            elif x_disc and not y_disc:
+                fig = px.box(plot_df, x=x, y=y, color=color_by, template="plotly_white",
+                             title=f"{y} for each value of {x}")
+            elif x_disc and y_disc:
+                fig = px.density_heatmap(plot_df, x=x, y=y, text_auto=True,
+                                         color_continuous_scale="Blues", title=f"{x} vs {y} (record counts)")
+            else:
+                fig = px.scatter(plot_df, x=x, y=y, color=color_by, opacity=0.55,
+                                 template="plotly_white", title=f"{x} vs {y}")
+            st.plotly_chart(fig, use_container_width=True)
+            if x_disc or y_disc:
+                st.caption("One of these columns has only a few distinct values, so a box plot is used "
+                           "instead of a scatter plot, which would pile points into straight lines.")
+        if len(df) > 5000:
+            st.caption("Showing a random sample of 5,000 rows to keep the chart responsive.")
 
 
 # ----------------------------------------------------------------------
