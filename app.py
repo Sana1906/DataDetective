@@ -28,8 +28,6 @@ import plotly.graph_objects as go
 import streamlit as st
 import re as _re
 
-# Streamlit treats HTML indented by 4+ spaces (or containing blank lines) as a
-# code block. Normalise every HTML snippet so it renders as real HTML.
 _orig_markdown = st.markdown
 
 
